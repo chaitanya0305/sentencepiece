@@ -1683,6 +1683,48 @@ TEST(SentencePieceModelConvertersTest, TreatNullByteAsUnused) {
   EXPECT_FALSE(no_fb_res.ok());
 }
 
+// The segmentation of a span must not depend on how much text precedes it.
+// "x" + "y" (-2.0) beats "xy" (-2.001) by 0.001, which a float32 path score
+// can no longer resolve after ~40k of accumulated log-probability.
+TEST(SentencePieceLiteTest, UnigramSegmentationIndependentOfPrefixLength) {
+  ::sentencepiece::ModelProto proto;
+  auto* trainer_spec = proto.mutable_trainer_spec();
+  trainer_spec->set_model_type(::sentencepiece::TrainerSpec::UNIGRAM);
+  trainer_spec->set_unk_id(0);
+  auto* unk = proto.add_pieces();
+  unk->set_piece("<unk>");
+  unk->set_type(::sentencepiece::ModelProto::SentencePiece::UNKNOWN);
+  for (const auto& [piece, score] :
+       std::vector<std::pair<std::string, float>>{
+           {"a", -10.0}, {"x", -1.0}, {"y", -1.0}, {"xy", -2.001}}) {
+    auto* sp = proto.add_pieces();
+    sp->set_piece(piece);
+    sp->set_type(::sentencepiece::ModelProto::SentencePiece::NORMAL);
+    sp->set_score(score);
+  }
+
+  auto fb = ToFlatbuffer(proto);
+  ASSERT_TRUE(fb.ok());
+  SentencePieceLiteProcessor processor(*fb);
+  ASSERT_EQ(processor.status(), StatusCode::kOk);
+  const int x_id = processor.PieceToId("x");
+  const int y_id = processor.PieceToId("y");
+
+  std::vector<int> ids;
+  ASSERT_EQ(processor.EncodeNormalized("xy", &ids), StatusCode::kOk);
+  EXPECT_EQ(ids, (std::vector<int>{x_id, y_id}));
+
+  for (int n : {10, 1000, 4000, 9000}) {
+    SCOPED_TRACE(n);
+    ids.clear();
+    ASSERT_EQ(processor.EncodeNormalized(std::string(n, 'a') + "xy", &ids),
+              StatusCode::kOk);
+    ASSERT_EQ(ids.size(), static_cast<size_t>(n + 2));
+    EXPECT_EQ(ids[n], x_id);
+    EXPECT_EQ(ids[n + 1], y_id);
+  }
+}
+
 TEST(SentencePieceLiteTest, ByteFallbackWithoutUnkId) {
   ::sentencepiece::ModelProto proto;
   auto* trainer_spec = proto.mutable_trainer_spec();

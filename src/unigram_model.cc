@@ -857,10 +857,17 @@ EncodeResult Model::EncodeOptimized(absl::string_view normalized) const {
     return {};
   }
   // Represents the last node of the best path.
+  //
+  // Path scores are accumulated in double precision. Piece scores are
+  // log-probabilities of a few units each, so a path over a long input quickly
+  // reaches magnitudes of 1e4..1e5, where a float32 ulp (~0.004..0.008) is
+  // larger than the score difference between competing segmentations. With a
+  // float accumulator, the segmentation of a word would then depend on how
+  // much text precedes it.
   struct BestPathNode {
-    int id = -1;  // The vocab id. (maybe -1 for UNK)
-    float best_path_score =
+    double best_path_score =
         0;  // The total score of the best path ending at this node.
+    int id = -1;  // The vocab id. (maybe -1 for UNK)
     int starts_at =
         -1;  // The starting position (in utf-8) of this node. The entire best
              // path can be constructed by backtracking along this link.
@@ -871,22 +878,22 @@ EncodeResult Model::EncodeOptimized(absl::string_view normalized) const {
   std::vector<BestPathNode> best_path_ends_at(size + 1);
   // Generate lattice on-the-fly (not stored) and update best_path_ends_at.
   size_t starts_at = 0;
-  const float kScoreResetThreshold = 100000.0f;
+  const double kScoreResetThreshold = 100000.0;
   size_t max_frontier = 0;
   while (starts_at < size) {
     std::size_t node_pos = 0;
     std::size_t key_pos = starts_at;
-    float best_path_score_till_here =
+    double best_path_score_till_here =
         best_path_ends_at[starts_at].best_path_score;
     if (best_path_score_till_here < -kScoreResetThreshold ||
         best_path_score_till_here > kScoreResetThreshold) {
-      const float offset = best_path_score_till_here;
+      const double offset = best_path_score_till_here;
       for (size_t i = starts_at; i <= max_frontier; ++i) {
         if (i == starts_at || best_path_ends_at[i].starts_at != -1) {
           best_path_ends_at[i].best_path_score -= offset;
         }
       }
-      best_path_score_till_here = 0.0f;
+      best_path_score_till_here = 0.0;
     }
     bool has_single_node = false;
     const int mblen =
@@ -906,8 +913,8 @@ EncodeResult Model::EncodeOptimized(absl::string_view normalized) const {
         const auto score = IsUserDefinedInlined(ret)
                                ? GetUserDefinedScore(length)
                                : GetScoreInlined(ret);
-        const auto candidate_best_path_score =
-            score + best_path_score_till_here;
+        const double candidate_best_path_score =
+            static_cast<double>(score) + best_path_score_till_here;
         if (target_node.starts_at == -1 ||
             candidate_best_path_score > target_node.best_path_score) {
           target_node.best_path_score = candidate_best_path_score;
@@ -923,8 +930,8 @@ EncodeResult Model::EncodeOptimized(absl::string_view normalized) const {
       max_frontier =
           std::max(max_frontier, starts_at + static_cast<size_t>(mblen));
       auto& target_node = best_path_ends_at[starts_at + mblen];
-      const auto candidate_best_path_score =
-          unk_score + best_path_score_till_here;
+      const double candidate_best_path_score =
+          static_cast<double>(unk_score) + best_path_score_till_here;
       if (target_node.starts_at == -1 ||
           candidate_best_path_score > target_node.best_path_score) {
         target_node.best_path_score = candidate_best_path_score;

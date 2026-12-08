@@ -1311,9 +1311,13 @@ StatusCode Model::PretokenizeAtSafeBoundaries(
 void Model::EncodeUnigram(std::string_view normalized, std::vector<int>* ids,
                           std::vector<std::string_view>* pieces, float alpha,
                           const FunctionRef<float()>* uniform_sampler) const {
+  // Path scores are accumulated in double precision: over a long input they
+  // reach magnitudes where a float32 ulp exceeds the score difference between
+  // competing segmentations, which would make the segmentation of a word depend
+  // on how much text precedes it.
   struct BestPathNode {
+    double best_path_score = 0;
     int id = -1;
-    float best_path_score = 0;
     int starts_at = -1;
   };
 
@@ -1332,23 +1336,23 @@ void Model::EncodeUnigram(std::string_view normalized, std::vector<int>* ids,
   InlineVector<BestPathNode, 128> best_path_ends_at(size + 1);
   int starts_at = 0;
   // Re-center accumulated Viterbi scores when exceeding +/-kScoreResetThreshold
-  // to prevent float32 significand precision loss on long inputs.
-  const float kScoreResetThreshold = score_reset_threshold_;
+  // to keep their magnitude bounded on long inputs.
+  const double kScoreResetThreshold = score_reset_threshold_;
   int max_frontier = 0;
   StringScanner scanner(normalized);
   while (starts_at < size) {
-    float best_path_score_till_here =
+    double best_path_score_till_here =
         best_path_ends_at[starts_at].best_path_score;
     if (std::isfinite(best_path_score_till_here) &&
         (best_path_score_till_here < -kScoreResetThreshold ||
          best_path_score_till_here > kScoreResetThreshold)) {
-      const float offset = best_path_score_till_here;
+      const double offset = best_path_score_till_here;
       for (int i = starts_at; i <= max_frontier; ++i) {
         if (i == starts_at || best_path_ends_at[i].starts_at != -1) {
           best_path_ends_at[i].best_path_score -= offset;
         }
       }
-      best_path_score_till_here = 0.0f;
+      best_path_score_till_here = 0.0;
     }
     bool has_single_node = false;
     const int mblen = static_cast<int>(scanner.NextLen());
@@ -1360,8 +1364,9 @@ void Model::EncodeUnigram(std::string_view normalized, std::vector<int>* ids,
           auto& target_node = best_path_ends_at[end_pos];
           const auto score =
               IsUserDefined(ret) ? GetUserDefinedScore(length) : GetScore(ret);
-          const auto candidate_best_path_score =
-              add_gumbel(score) + best_path_score_till_here;
+          const double candidate_best_path_score =
+              static_cast<double>(add_gumbel(score)) +
+              best_path_score_till_here;
           if (target_node.starts_at == -1 ||
               candidate_best_path_score > target_node.best_path_score) {
             target_node.best_path_score = candidate_best_path_score;
@@ -1376,8 +1381,9 @@ void Model::EncodeUnigram(std::string_view normalized, std::vector<int>* ids,
       const int end_pos = starts_at + mblen;
       max_frontier = std::max(max_frontier, end_pos);
       auto& target_node = best_path_ends_at[end_pos];
-      const auto candidate_best_path_score =
-          add_gumbel(unk_penalty_score) + best_path_score_till_here;
+      const double candidate_best_path_score =
+          static_cast<double>(add_gumbel(unk_penalty_score)) +
+          best_path_score_till_here;
       if (target_node.starts_at == -1 ||
           candidate_best_path_score > target_node.best_path_score) {
         target_node.best_path_score = candidate_best_path_score;

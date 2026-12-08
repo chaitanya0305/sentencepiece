@@ -1038,6 +1038,34 @@ TEST(UnigramModelTest, RejectNaNAndInfScoresTest) {
   }
 }
 
+// The segmentation of a span must not depend on how much text precedes it.
+// "x" + "y" (-2.0) beats "xy" (-2.001) by 0.001. After ~40k of accumulated
+// path score, a float32 accumulator (ulp ~0.004) can no longer tell the two
+// paths apart and picks "xy".
+TEST(UnigramModelTest, SegmentationIndependentOfPrecedingTextLength) {
+  ModelProto model_proto = MakeBaseModelProto();
+  AddPiece(&model_proto, "a", -10.0);
+  AddPiece(&model_proto, "x", -1.0);
+  AddPiece(&model_proto, "y", -1.0);
+  AddPiece(&model_proto, "xy", -2.001);
+  Model model(model_proto);
+  ASSERT_TRUE(model.status().ok());
+
+  const EncodeResult alone = model.Encode("xy");
+  ASSERT_EQ(2, alone.size());
+  EXPECT_EQ("x", alone[0].first);
+  EXPECT_EQ("y", alone[1].first);
+
+  for (int n : {10, 1000, 4000, 9000}) {
+    SCOPED_TRACE(n);
+    const std::string input = std::string(n, 'a') + "xy";
+    const EncodeResult result = model.Encode(input);
+    ASSERT_EQ(n + 2, result.size());
+    EXPECT_EQ("x", result[n].first);
+    EXPECT_EQ("y", result[n + 1].first);
+  }
+}
+
 TEST(UnigramModelTest, LongTextScoreRecenteringTest) {
   ModelProto model_proto = MakeBaseModelProto();
   AddPiece(&model_proto, "ab", -10.0);
