@@ -1683,6 +1683,70 @@ TEST(SentencePieceModelConvertersTest, TreatNullByteAsUnused) {
   EXPECT_FALSE(no_fb_res.ok());
 }
 
+// With treat_whitespace_as_suffix, the dummy whitespace is appended to the
+// end of the normalized text, so Decode() must remove it from the end and
+// keep a leading whitespace that came from the input.
+TEST(SentencePieceLiteTest, WhitespaceSuffixRoundTrip) {
+  constexpr char kWS[] = "\xe2\x96\x81";
+  for (bool remove_extra_whitespaces : {true, false}) {
+    SCOPED_TRACE(remove_extra_whitespaces);
+    ::sentencepiece::ModelProto proto;
+    auto* trainer_spec = proto.mutable_trainer_spec();
+    trainer_spec->set_model_type(::sentencepiece::TrainerSpec::UNIGRAM);
+    trainer_spec->set_unk_id(0);
+    trainer_spec->set_treat_whitespace_as_suffix(true);
+    auto* normalizer_spec = proto.mutable_normalizer_spec();
+    normalizer_spec->set_add_dummy_prefix(true);
+    normalizer_spec->set_remove_extra_whitespaces(remove_extra_whitespaces);
+    normalizer_spec->set_escape_whitespaces(true);
+    auto add = [&](const std::string& piece, float score,
+                   ::sentencepiece::ModelProto::SentencePiece::Type type) {
+      auto* sp = proto.add_pieces();
+      sp->set_piece(piece);
+      sp->set_score(score);
+      sp->set_type(type);
+    };
+    using Type = ::sentencepiece::ModelProto::SentencePiece;
+    add("<unk>", 0, Type::UNKNOWN);
+    add("</s>", 0, Type::CONTROL);
+    add(std::string("hello") + kWS, -1, Type::NORMAL);
+    add(std::string("world") + kWS, -1, Type::NORMAL);
+    add(kWS, -2, Type::NORMAL);
+    for (const char* c : {"h", "e", "l", "o", "w", "r", "d"}) {
+      add(c, -5, Type::NORMAL);
+    }
+
+    auto fb = ToFlatbuffer(proto);
+    ASSERT_TRUE(fb.ok());
+    SentencePieceLiteProcessor processor(*fb);
+    ASSERT_EQ(processor.status(), StatusCode::kOk);
+
+    std::vector<std::string> inputs = {"hello world"};
+    if (!remove_extra_whitespaces) {
+      inputs.insert(inputs.end(), {" hello", "hello  world", " hello "});
+    }
+    for (const auto& input : inputs) {
+      SCOPED_TRACE(input);
+      std::vector<int> ids;
+      ASSERT_EQ(processor.Encode(input, &ids), StatusCode::kOk);
+      std::string decoded;
+      ASSERT_EQ(processor.Decode(ids, &decoded), StatusCode::kOk);
+      EXPECT_EQ(decoded, input);
+
+      ids.push_back(processor.PieceToId("</s>"));
+      std::vector<std::string_view> pieces;
+      ASSERT_EQ(processor.Decode(ids, &decoded, &pieces), StatusCode::kOk);
+      EXPECT_EQ(decoded, input);
+      ASSERT_EQ(pieces.size(), ids.size());
+      for (const auto& piece : pieces) {
+        EXPECT_GE(piece.data(), decoded.data());
+        EXPECT_LE(piece.data() + piece.size(), decoded.data() + decoded.size());
+      }
+      EXPECT_TRUE(pieces.back().empty());
+    }
+  }
+}
+
 TEST(SentencePieceLiteTest, ByteFallbackWithoutUnkId) {
   ::sentencepiece::ModelProto proto;
   auto* trainer_spec = proto.mutable_trainer_spec();

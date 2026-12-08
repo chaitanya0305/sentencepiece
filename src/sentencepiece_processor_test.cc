@@ -1698,6 +1698,94 @@ TEST(SentencePieceProcessorTest, NBestAndSampleOptimizedMatchProto) {
   }
 }
 
+// With treat_whitespace_as_suffix, the normalizer appends the dummy
+// whitespace to the end of the text ("hello world" -> "hello_world_"), so
+// Decode() must drop it from the end, and must keep a leading whitespace that
+// came from the input.
+TEST(SentencePieceProcessorTest, WhitespaceSuffixRoundTripTest) {
+  auto make_proto = [](bool remove_extra_whitespaces) {
+    ModelProto proto;
+    proto.mutable_trainer_spec()->set_model_type(TrainerSpec::UNIGRAM);
+    proto.mutable_trainer_spec()->set_treat_whitespace_as_suffix(true);
+    proto.mutable_normalizer_spec()->set_add_dummy_prefix(true);
+    proto.mutable_normalizer_spec()->set_remove_extra_whitespaces(
+        remove_extra_whitespaces);
+    proto.mutable_normalizer_spec()->set_escape_whitespaces(true);
+    auto add = [&](absl::string_view piece, float score,
+                   ModelProto::SentencePiece::Type type =
+                       ModelProto::SentencePiece::NORMAL) {
+      auto* sp = proto.add_pieces();
+      sp->set_piece(std::string(piece));
+      sp->set_score(score);
+      sp->set_type(type);
+    };
+    add("<unk>", 0, ModelProto::SentencePiece::UNKNOWN);
+    add("<s>", 0, ModelProto::SentencePiece::CONTROL);
+    add("</s>", 0, ModelProto::SentencePiece::CONTROL);
+    add("hello" WS, -1);
+    add("world" WS, -1);
+    add(WS, -2);
+    for (absl::string_view c : {"h", "e", "l", "o", "w", "r", "d"}) {
+      add(c, -5);
+    }
+    return proto;
+  };
+
+  {
+    SentencePieceProcessor sp;
+    ASSERT_TRUE(sp.Load(make_proto(true)).ok());
+    ASSERT_TRUE(sp.SetDecodeExtraOptions("").ok());
+
+    std::vector<std::string> pieces;
+    ASSERT_TRUE(sp.Encode("hello world", &pieces).ok());
+    EXPECT_THAT(pieces, ::testing::ElementsAre("hello" WS, "world" WS));
+
+    std::string text;
+    ASSERT_TRUE(sp.Decode(pieces, &text).ok());
+    EXPECT_EQ("hello world", text);
+
+    std::vector<int> ids;
+    ASSERT_TRUE(sp.Encode("hello world", &ids).ok());
+    ASSERT_TRUE(sp.Decode(ids, &text).ok());
+    EXPECT_EQ("hello world", text);
+
+    // A trailing control symbol must not prevent the removal.
+    ids.push_back(sp.PieceToId("</s>"));
+    ASSERT_TRUE(sp.Decode(ids, &text).ok());
+    EXPECT_EQ("hello world", text);
+
+    SentencePieceText spt;
+    ASSERT_TRUE(sp.Decode(ids, &spt).ok());
+    EXPECT_EQ("hello world", spt.text());
+    ASSERT_EQ(3, spt.pieces_size());
+    EXPECT_EQ("hello ", spt.pieces(0).surface());
+    EXPECT_EQ(0, spt.pieces(0).begin());
+    EXPECT_EQ(6, spt.pieces(0).end());
+    EXPECT_EQ("world", spt.pieces(1).surface());
+    EXPECT_EQ(6, spt.pieces(1).begin());
+    EXPECT_EQ(11, spt.pieces(1).end());
+    EXPECT_EQ(11, spt.pieces(2).begin());
+    EXPECT_EQ(11, spt.pieces(2).end());
+  }
+
+  {
+    // Leading and inner whitespace from the input is preserved.
+    SentencePieceProcessor sp;
+    ASSERT_TRUE(sp.Load(make_proto(false)).ok());
+    for (absl::string_view input : {" hello", "hello  world", " hello "}) {
+      SCOPED_TRACE(input);
+      std::vector<int> ids;
+      ASSERT_TRUE(sp.Encode(input, &ids).ok());
+      std::string text;
+      ASSERT_TRUE(sp.Decode(ids, &text).ok());
+      EXPECT_EQ(input, text);
+      SentencePieceText spt;
+      ASSERT_TRUE(sp.Decode(ids, &spt).ok());
+      EXPECT_EQ(input, spt.text());
+    }
+  }
+}
+
 TEST(SentencePieceProcessorTest, ReverseExtraOptionsEmptyAndSmallInputs) {
   ModelProto model_proto;
   auto add_sp = [&](absl::string_view piece, float score,

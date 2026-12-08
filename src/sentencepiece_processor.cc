@@ -29,6 +29,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/str_split.h"
@@ -480,7 +481,9 @@ absl::Status SentencePieceProcessor::Decode(
     }
 
     bool has_bos_ws = false;  // whether the token starts with a kSpaceSymbol
-    if (is_bos_ws &&
+    // With treat_whitespace_as_suffix, the dummy whitespace is at the end, so
+    // a leading kSpaceSymbol comes from the input and must be kept.
+    if (is_bos_ws && !IsWhitespaceSuffixModel() &&
         (!model_proto_ || model_proto_->normalizer_spec().add_dummy_prefix() ||
          model_proto_->normalizer_spec().remove_extra_whitespaces())) {
       // Consume if the current position is bos and
@@ -581,6 +584,9 @@ absl::Status SentencePieceProcessor::Decode(
   int byte_start = 0;
   bool is_bos_ws = true;  // whether we expect a bos ws token to consume.
   bool bos_ws_seen = false;
+  // Index of the last piece whose decoded surface ended with a space taken
+  // from a trailing kSpaceSymbol, if nothing has been emitted after it.
+  int eos_ws_index = -1;
 
   for (int i = 0; i < spt->pieces_size(); ++i) {
     const auto& sp = spt->pieces(i);
@@ -597,9 +603,33 @@ absl::Status SentencePieceProcessor::Decode(
       mut_sp->set_begin(begin_pos);
       mut_sp->set_end(text->size());
       mut_sp->set_surface(text->data() + begin_pos, text->size() - begin_pos);
+      if (text->size() > begin_pos) {
+        eos_ws_index =
+            (!IsUnknownId(*model_, unk_id_, sp.id()) &&
+             absl::EndsWith(sp.piece(), kSpaceSymbol))
+                ? i
+                : -1;
+      }
+    } else {
+      eos_ws_index = -1;
     }
   }
   ABSL_RETURN_IF_ERROR(ProcessBytePieces(byte_start, spt->pieces_size()));
+
+  // With treat_whitespace_as_suffix, the dummy whitespace is appended to the
+  // end of the normalized text instead of the beginning. Remove it here, the
+  // same way a leading dummy whitespace is removed above.
+  if (eos_ws_index >= 0 && HasDummySuffix() && absl::EndsWith(*text, " ")) {
+    text->pop_back();
+    const size_t new_size = text->size();
+    for (int i = eos_ws_index; i < spt->pieces_size(); ++i) {
+      auto* mut_sp = spt->mutable_pieces(i);
+      if (mut_sp->begin() > new_size) mut_sp->set_begin(new_size);
+      if (mut_sp->end() > new_size) mut_sp->set_end(new_size);
+    }
+    auto* last = spt->mutable_pieces(eos_ws_index);
+    last->mutable_surface()->pop_back();
+  }
 
   if (denormalizer_) {
     *text = denormalizer_->Normalize(*text);
@@ -1468,6 +1498,9 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
   };
 
   bool is_bos_ws = true;
+  // Whether the decoded text currently ends with a space that came from a
+  // trailing kSpaceSymbol of the last non-empty piece.
+  bool ends_with_eos_ws = false;
   const int num_pieces = model_->GetPieceSize();
   for (const auto& item : active_input) {
     int id = -1;
@@ -1488,6 +1521,7 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
       const int byte = PieceToByte(piece);
       RET_CHECK_LE(0, byte);
       byte_queue.append(1, byte);
+      ends_with_eos_ws = false;
     } else {
       ABSL_RETURN_IF_ERROR(ProcessByteQueue());
       if (!detokenized->empty()) {
@@ -1500,7 +1534,7 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
 
       absl::string_view p = piece;
       bool has_bos_ws = false;
-      if (is_bos_ws &&
+      if (is_bos_ws && !IsWhitespaceSuffixModel() &&
           (!model_proto_ ||
            model_proto_->normalizer_spec().add_dummy_prefix() ||
            model_proto_->normalizer_spec().remove_extra_whitespaces())) {
@@ -1511,7 +1545,9 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
         }
       }
 
-      if (IsUnknownId(*model_, unk_id_, id)) {
+      const size_t begin_pos = detokenized->size();
+      const bool is_unk = IsUnknownId(*model_, unk_id_, id);
+      if (is_unk) {
         if (id >= 0 && model_->IdToPiece(id) == piece) {
           absl::StrAppend(detokenized, unk_surface);
         } else {
@@ -1521,6 +1557,9 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
         absl::StrAppend(detokenized,
                         absl::StrReplaceAll(p, {{kSpaceSymbol, " "}}));
       }
+      if (detokenized->size() > begin_pos) {
+        ends_with_eos_ws = !is_unk && absl::EndsWith(p, kSpaceSymbol);
+      }
 
       if (has_bos_ws || !detokenized->empty()) {
         is_bos_ws = false;
@@ -1529,11 +1568,27 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
   }
   ABSL_RETURN_IF_ERROR(ProcessByteQueue());
 
+  // Removes the dummy whitespace appended by treat_whitespace_as_suffix.
+  if (ends_with_eos_ws && HasDummySuffix() &&
+      absl::EndsWith(*detokenized, " ")) {
+    detokenized->pop_back();
+  }
+
   if (denormalizer_) {
     *detokenized = denormalizer_->Normalize(*detokenized);
   }
 
   return absl::OkStatus();
+}
+
+bool SentencePieceProcessor::IsWhitespaceSuffixModel() const {
+  return model_proto_ &&
+         model_proto_->trainer_spec().treat_whitespace_as_suffix();
+}
+
+bool SentencePieceProcessor::HasDummySuffix() const {
+  return IsWhitespaceSuffixModel() &&
+         model_proto_->normalizer_spec().add_dummy_prefix();
 }
 
 namespace io {

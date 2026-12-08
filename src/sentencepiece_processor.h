@@ -466,6 +466,13 @@ class SentencePieceProcessor {
 
   bool HasUnkPieceOption() const;
 
+  // Returns true if the model was trained with treat_whitespace_as_suffix.
+  bool IsWhitespaceSuffixModel() const;
+
+  // Returns true if the normalizer appends a dummy whitespace to the end of
+  // the input (treat_whitespace_as_suffix with add_dummy_prefix).
+  bool HasDummySuffix() const;
+
   absl::Status PopulateSentencePieceText(
       absl::string_view input, absl::string_view normalized,
       absl::Span<const size_t> norm_to_orig,

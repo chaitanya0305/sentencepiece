@@ -644,6 +644,9 @@ class Normalizer {
   }
 
   bool remove_extra_whitespaces() const { return remove_extra_whitespaces_; }
+  bool treat_whitespace_as_suffix() const {
+    return treat_whitespace_as_suffix_;
+  }
 
  private:
   // Fast path for identity normalization without offsets (empty compiled map),
@@ -859,6 +862,10 @@ class Model {
 
   bool remove_extra_whitespaces() const {
     return normalizer_.remove_extra_whitespaces();
+  }
+
+  bool treat_whitespace_as_suffix() const {
+    return normalizer_.treat_whitespace_as_suffix();
   }
 
   bool has_non_leading_space_symbol() const {
@@ -1833,6 +1840,13 @@ StatusCode SentencePieceLiteProcessor::Decode(
   bool bos_ws_seen = false;
   const bool add_dummy_prefix = model_->add_dummy_prefix();
   const bool remove_extra_whitespaces = model_->remove_extra_whitespaces();
+  // With treat_whitespace_as_suffix, the dummy whitespace is appended to the
+  // end of the normalized text, so it is stripped from the end instead of the
+  // beginning.
+  const bool ws_suffix = model_->treat_whitespace_as_suffix();
+  // Index of the last non-empty piece if its output ends with a space taken
+  // from a trailing kSpaceSymbol, or -1.
+  int eos_ws_index = -1;
   const bool has_internal_space_symbol = model_->has_non_leading_space_symbol();
 
   const int vocab_size = model_->vocab_size();
@@ -1851,6 +1865,7 @@ StatusCode SentencePieceLiteProcessor::Decode(
       output->append(model_->unk_surface());
       set_offset(i, begin_pos, output->size());
       is_bos_ws = false;
+      if (output->size() > begin_pos) eos_ws_index = -1;
       continue;
     }
 
@@ -1859,6 +1874,7 @@ StatusCode SentencePieceLiteProcessor::Decode(
         first_byte_index = i;
       }
       accumulated_bytes.push_back(static_cast<unsigned char>(byte));
+      eos_ws_index = -1;
     } else {
       flush_bytes();
 
@@ -1875,7 +1891,8 @@ StatusCode SentencePieceLiteProcessor::Decode(
 
       const std::string_view piece = model_->IdToPiece(id);
       std::string_view piece_view = piece;
-      if (is_bos_ws && (add_dummy_prefix || remove_extra_whitespaces)) {
+      if (is_bos_ws && !ws_suffix &&
+          (add_dummy_prefix || remove_extra_whitespaces)) {
         const bool consumed = piece_view.starts_with(kSpaceSymbol);
         if (consumed) {
           piece_view.remove_prefix(kSpaceSymbol.size());
@@ -1893,16 +1910,39 @@ StatusCode SentencePieceLiteProcessor::Decode(
         output->push_back(' ');
         piece_view.remove_prefix(kSpaceSymbol.size());
       }
+      // True if this piece's output will end with a space from kSpaceSymbol.
+      const bool ends_with_ws =
+          piece_view.ends_with(kSpaceSymbol) ||
+          (piece_view.empty() && output->size() > begin_pos);
       if (!has_internal_space_symbol) {
         output->append(piece_view.data(), piece_view.size());
       } else {
         ReplaceAll(piece_view, kSpaceSymbol, " ", output);
       }
       set_offset(i, begin_pos, output->size());
+      if (output->size() > begin_pos) {
+        eos_ws_index = ends_with_ws ? static_cast<int>(i) : -1;
+      }
     }
   }
 
   flush_bytes();
+
+  if (ws_suffix && add_dummy_prefix && eos_ws_index >= 0 &&
+      !output->empty() && output->back() == ' ') {
+    output->pop_back();
+    const size_t new_size = output->size();
+    // Shrinks the offsets of the piece that held the dummy whitespace and of
+    // any (zero-width) pieces after it.
+    for (size_t j = eos_ws_index; pieces != nullptr && j < ids.size(); ++j) {
+      const size_t begin = static_cast<size_t>(reinterpret_cast<uintptr_t>(
+                               (*pieces)[j].data())) -
+                           1;
+      const size_t end = begin + (*pieces)[j].size();
+      const size_t new_begin = std::min(begin, new_size);
+      set_offset(j, new_begin, std::max(new_begin, std::min(end, new_size)));
+    }
+  }
 
   if (pieces != nullptr) {
     // TRICKY: In-place convert stored integer byte offsets to valid memory
